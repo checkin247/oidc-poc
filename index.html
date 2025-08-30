@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Keycloak OIDC PoC — Pure PKCE</title>
+    <link rel="icon" href="data:,">
+    <style>
+      :root { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, Apple Color Emoji, Segoe UI Emoji; }
+      body { margin: 2rem; }
+      .card { max-width: 960px; border: 1px solid #e5e7eb; border-radius: 1rem; padding: 1rem 1.25rem; box-shadow: 0 1px 2px rgba(0,0,0,.05); }
+      .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+      button { padding: .6rem 1rem; border: 1px solid #d1d5db; border-radius: .75rem; background: white; cursor: pointer; }
+      button.primary { border-color: #000; }
+      .muted { color: #6b7280; }
+      pre { white-space: pre-wrap; word-break: break-word; background: #f9fafb; padding: 1rem; border-radius: .75rem; max-height: 30rem; overflow:auto; }
+      code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, Liberation Mono, monospace; }
+      .small { font-size: .9rem; }
+      label { display:block; margin-top:.5rem; font-weight:600; }
+      input { padding:.3rem .5rem; margin-top:.2rem; width:100%; }
+      .form { margin-bottom:1rem; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>Keycloak OIDC PoC — Pure PKCE (No Adapter)</h1>
+      <div class="form">
+        <label>Issuer / Auth URL <input id="issuer" value="" placeholder="https://oidc-compliant-endpoint.example"></label>
+        <label>Realm <input id="realm" value="" placeholder="realm name"></label>
+        <label>Client ID <input id="clientId" value="" placeholder="client id"></label>
+        <label>Redirect URI <input id="redirectUri" value="http://127.0.0.1:3000/index.html"></label>
+      </div>
+      <div class="row" style="margin: .75rem 0 1rem">
+        <button id="login" class="primary">Login with OIDC</button>
+        <button id="logout">Logout</button>
+        <button id="refresh">Refresh token</button>
+        <span id="status" class="muted"></span>
+      </div>
+      <h3>Basic User Info</h3>
+      <pre id="userinfo">(not signed in)</pre>
+      <details open>
+        <summary>Debug Log</summary>
+        <pre id="debug">(waiting)</pre>
+      </details>
+      <details>
+        <summary>Tokens</summary>
+        <pre id="tokens">—</pre>
+      </details>
+    </div>
+
+    <script>
+      (function(){
+        function $(id){ return document.getElementById(id); }
+        function log(){
+          var args = Array.prototype.slice.call(arguments).map(function(a){
+            if (typeof a === 'string') return a;
+            try { return JSON.stringify(a); } catch(e) { return String(a); }
+          });
+          var msg = args.join(' ');
+          console.log('[DEBUG]', msg);
+          var el = $('debug');
+          el.textContent = (el.textContent === '(waiting)' ? '' : el.textContent + "\n") + msg;
+        }
+        function setStatus(t){ $('status').textContent = t || ''; }
+
+        // ---- Dynamic config ----
+        var config = {
+          issuer: $('issuer').value,
+          realm: $('realm').value,
+          clientId: $('clientId').value,
+          redirectUri: $('redirectUri').value
+        };
+		function saveConfig(){ try { localStorage.setItem('poc_config', JSON.stringify(config)); } catch(e){} }
+		function loadConfig(){
+		  try {
+			var raw = localStorage.getItem('poc_config');
+			if (raw) {
+			  var parsed = JSON.parse(raw);
+			  if (parsed && typeof parsed === 'object') config = Object.assign(config, parsed);
+			}
+		  } catch(e){}
+		}
+		function applyConfigToInputs(){
+			$('issuer').value = config.issuer;
+			$('realm').value = config.realm;
+			$('clientId').value = config.clientId;
+			$('redirectUri').value = config.redirectUri;
+		}
+        function updateConfig(){
+		  config.realm = $('realm').value.trim();
+          config.issuer = $('issuer').value.trim();
+		  config.clientId = $('clientId').value.trim();
+		  config.redirectUri = $('redirectUri').value.trim();
+		  saveConfig();
+		  log('Updated config', JSON.stringify(config));
+        }
+        loadConfig(); applyConfigToInputs(); updateConfig();
+		$('issuer').onchange = $('realm').onchange = $('clientId').onchange = $('redirectUri').onchange = updateConfig;
+
+        // Derived endpoints
+        function endpoints(){
+		  var oidc_url = config.issuer;
+		  // Only process if issuer is non-empty
+		  if (oidc_url && oidc_url.trim() !== "") {
+			oidc_url = oidc_url.trim();
+
+			// Ensure trailing slash
+			if (!oidc_url.endsWith("/")) {
+			  oidc_url += "/";
+			}
+
+			// Ensure it contains the realms/<realm> path
+			if (!oidc_url.includes("realms")) {
+			  oidc_url += "realms/" + config.realm;
+			}
+		  }
+          return {
+            AUTH: oidc_url + '/protocol/openid-connect/auth',
+            TOKEN: oidc_url + '/protocol/openid-connect/token',
+            USERINFO: oidc_url + '/protocol/openid-connect/userinfo',
+			LOGOUT: oidc_url + '/protocol/openid-connect/logout'
+          };
+        }
+
+        function randomStr(len){
+          var arr = new Uint8Array(len);
+          crypto.getRandomValues(arr);
+          return b64url(arr);
+        }
+        function b64url(input){
+          var str = (input instanceof Uint8Array) ? String.fromCharCode.apply(null, input) : input;
+          var b64 = btoa(str).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+          return b64;
+        }
+        function toUint8(s){
+          var arr = new Uint8Array(s.length);
+          for (var i=0;i<s.length;i++) arr[i] = s.charCodeAt(i);
+          return arr;
+        }
+        function sha256Base64Url(s){
+          return crypto.subtle.digest('SHA-256', toUint8(s)).then(function(buf){
+            return b64url(new Uint8Array(buf));
+          });
+        }
+
+        function store(k,v){ sessionStorage.setItem(k,v); }
+        function get(k){ return sessionStorage.getItem(k); }
+        function del(k){ sessionStorage.removeItem(k); }
+
+        function startLogin(){
+		  updateConfig(); // capture latest edits
+		  if (!config.clientId || !config.issuer || !config.redirectUri){
+			setStatus('Missing config: issuer/clientId/redirectUri');
+			return;
+		  }
+		  saveConfig(); // ensure persistence before leaving for auth
+
+		  var ep = endpoints();
+		  var state = randomStr(16);
+		  var nonce = randomStr(16);
+		  var code_verifier = randomStr(64);
+		  sha256Base64Url(code_verifier).then(function(code_challenge){
+			store('poc_state', state);
+			store('poc_nonce', nonce);
+			store('poc_cv_'+state, code_verifier);
+			var u = new URL(ep.AUTH);
+			u.searchParams.set('client_id', config.clientId);
+			u.searchParams.set('redirect_uri', config.redirectUri);
+			u.searchParams.set('response_type', 'code');
+			u.searchParams.set('scope', 'openid profile email');
+			u.searchParams.set('state', state);
+			u.searchParams.set('nonce', nonce);
+			u.searchParams.set('code_challenge', code_challenge);
+			u.searchParams.set('code_challenge_method', 'S256');
+			location.assign(u.toString());
+		  });
+		}
+
+        function exchangeCode(){
+          var q = new URLSearchParams(location.search);
+          var code = q.get('code');
+          var state = q.get('state');
+          if (!code || !state) return false;
+          var cv = get('poc_cv_'+state);
+          if (!cv){ log('No stored code_verifier for this state'); return false; }
+
+          var ep = endpoints();
+          var form = new URLSearchParams();
+          form.set('grant_type', 'authorization_code');
+          form.set('client_id', config.clientId);
+          form.set('redirect_uri', config.redirectUri);
+          form.set('code', code);
+          form.set('code_verifier', cv);
+
+          return fetch(ep.TOKEN, { method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body: form })
+            .then(function(r){ return r.json(); })
+            .then(function(tok){
+              log('token keys:', Object.keys(tok));
+              if (!tok.id_token) throw new Error('No id_token');
+              store('poc_access_token', tok.access_token);
+              store('poc_id_token', tok.id_token);
+              try { history.replaceState({}, document.title, config.redirectUri); } catch(e) {}
+              return tok;
+            });
+        }
+
+        function loadUser(){
+          var at = get('poc_access_token');
+          if (!at) { setStatus('Signed out'); return; }
+          var ep = endpoints();
+          fetch(ep.USERINFO, { headers: { 'Authorization': 'Bearer ' + at } })
+            .then(function(r){ return r.json(); })
+            .then(function(ui){
+              setStatus('Signed in');
+              $('userinfo').textContent = JSON.stringify({
+                sub: ui.sub, preferred_username: ui.preferred_username, email: ui.email, name: ui.name
+              }, null, 2);
+              $('tokens').textContent = JSON.stringify({ access_token: at.substring(0,30)+'…', id_token: (get('poc_id_token')||'').substring(0,30)+'…' }, null, 2);
+            })
+            .catch(function(e){ log('userinfo error', e && e.message || e); setStatus('UserInfo failed'); });
+        }
+
+        function logout(){
+			// Perform RP-initiated logout on Keycloak, then return to redirectUri
+			var ep = endpoints();
+			var idt = get('poc_id_token');
+			var u = new URL(ep.LOGOUT);
+			if (idt) u.searchParams.set('id_token_hint', idt);
+			u.searchParams.set('post_logout_redirect_uri', config.redirectUri);
+			u.searchParams.set('client_id', config.clientId);
+			// Clear only volatile session tokens; keep localStorage config
+			try {
+			sessionStorage.removeItem('poc_access_token');
+			sessionStorage.removeItem('poc_id_token');
+			sessionStorage.removeItem('poc_state');
+			// leave code verifiers; they'll be overwritten next login
+			} catch(e){}
+			setStatus('Signing out…');
+			location.assign(u.toString());
+		}
+
+        $('login').onclick = function(){ startLogin(); };
+        $('logout').onclick = function(){ logout(); };
+        $('refresh').onclick = function(){ loadUser(); };
+
+        (function init(){
+		  loadConfig(); applyConfigToInputs(); updateConfig();
+          var q = new URLSearchParams(location.search);
+          if (q.get('code') && q.get('state')){
+            exchangeCode().then(loadUser).catch(function(e){ log('exchange error', e && e.message || e); setStatus('Exchange failed'); });
+          } else {
+            loadUser();
+          }
+        })();
+      })();
+    </script>
+  </body>
+</html>
